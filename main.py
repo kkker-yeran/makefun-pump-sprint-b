@@ -234,6 +234,24 @@ class Bot:
         return free
 
     def order(self, side, mint, amount, slip):
+        if side == "buy":
+            # Defensive hard caps at the single order choke point, using
+            # existing limits only (no strategy parameters changed):
+            # never open beyond max_open_positions distinct mints, and
+            # never let held cost + pending buys + this buy exceed
+            # MAX_EXPOSURE. Returns None when blocked; callers must not
+            # mutate position state in that case. Sells are never blocked.
+            pending_buy = self.pending_mints("buy")
+            open_mints = set(self.positions) | pending_buy
+            cap = self.caps.get("max_open_positions")
+            if cap is not None and mint not in open_mints \
+                    and len(open_mints) >= int(cap):
+                return None
+            exposure = sum(cost for _t, cost in self.positions.values())
+            exposure += sum(o["amount"] for o in self.pending.values()
+                            if o["side"] == "buy")
+            if exposure + int(amount) > MAX_EXPOSURE:
+                return None
         cid = "o%d" % self.next_id
         self.next_id += 1
         o = {"side": side, "client_id": cid, "mint": mint,
@@ -291,8 +309,10 @@ class Bot:
             if self.slot - c.last_trade_slot >= STALE_SLOTS and (ratio is None or ratio < 1.05):
                 sell = True
             if sell:
-                orders.append(self.order("sell", mint, tokens, SELL_SLIPPAGE_BPS))
-                c.exit_now = False
+                o = self.order("sell", mint, tokens, SELL_SLIPPAGE_BPS)
+                if o is not None:
+                    orders.append(o)
+                    c.exit_now = False
 
         if flatten or elapsed >= STOP_ENTRIES_AFTER:
             return orders
@@ -314,7 +334,10 @@ class Bot:
                 continue
             if self.free_cash() < amount + self.tx_fee:
                 continue
-            orders.append(self.order("buy", mint, amount, BUY_SLIPPAGE_BPS))
+            o = self.order("buy", mint, amount, BUY_SLIPPAGE_BPS)
+            if o is None:
+                continue
+            orders.append(o)
             c.committed += amount
             c.adds += 1
             exposure += amount
@@ -364,7 +387,10 @@ class Bot:
                     continue
                 if self.free_cash() < amount + self.tx_fee:
                     break
-                orders.append(self.order("buy", c.mint, amount, BUY_SLIPPAGE_BPS))
+                o = self.order("buy", c.mint, amount, BUY_SLIPPAGE_BPS)
+                if o is None:
+                    continue
+                orders.append(o)
                 c.entered = True
                 c.committed = amount
                 c.adds = 0
@@ -400,11 +426,13 @@ class Bot:
             if probes:
                 c = probes[0][2]
                 if self.free_cash() >= PROBE_BUY + self.tx_fee:
-                    orders.append(self.order("buy", c.mint, PROBE_BUY,
-                                             BUY_SLIPPAGE_BPS))
-                    c.probe = True
-                    c.committed = PROBE_BUY
-                    c.entry_slot = self.slot
+                    o = self.order("buy", c.mint, PROBE_BUY,
+                                   BUY_SLIPPAGE_BPS)
+                    if o is not None:
+                        orders.append(o)
+                        c.probe = True
+                        c.committed = PROBE_BUY
+                        c.entry_slot = self.slot
         return orders
 
 
@@ -415,11 +443,27 @@ def main():
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except (ValueError, TypeError):
+            continue  # malformed NDJSON line: skip, keep the session alive
+        if not isinstance(msg, dict):
+            continue
         kind = msg.get("type")
         if kind == "hello":
-            bot = Bot(msg)
+            try:
+                bot = Bot(msg)
+            except (KeyError, TypeError, ValueError):
+                bot = None  # abnormal hello: wait for a valid one
         elif kind == "batch":
+            if bot is None:
+                # batch before hello: ack with no orders instead of crashing
+                if "seq" in msg:
+                    out.write(json.dumps({"type": "reply", "seq": msg["seq"],
+                                          "orders": []},
+                                         separators=(",", ":")) + "\n")
+                    out.flush()
+                continue
             bot.apply(msg)
             wire = []
             for o in bot.decide():
